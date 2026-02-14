@@ -1,0 +1,199 @@
+\documentclass[10pt, a4paper]{article}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsfonts}
+\usepackage[utf8]{inputenc}
+\usepackage[russian]{babel}
+\usepackage{wrapfig}
+\usepackage{graphicx}
+\usepackage[letterpaper,top=2cm,bottom=2cm,left=3cm,right=3cm,marginparwidth=1.75cm]{geometry}
+
+\title{Домашняя работа №1 по курсу NLP}
+\author{Борисов Иван Максимович}
+\date{2026.02.14}
+
+\begin{document}
+
+\maketitle
+\newpage
+
+\section{Основная цель работы}
+Основной задачей ставится обучение дистиллированного Берта на задачу NER (named entity recognition). В рамках выполнения задания предстоит: 
+\begin{itemize}
+    \item Дообучить классический bert-base-cased на задачу NER
+    \item Применить метод снижения размерности матрицы эмбеддингов
+    \item Обучить дистиллированную версию Берта на дообученный большой Берт
+\end{itemize}
+Предлагается использовать готовый датасет, который можно скачать с Hugging Face из репозитория `lhoestq/conll2003`, в нем уже произведено разделение на train/test, будем использовать готовое разделение. Основной метрикой качества предсказания будет выступать f1-мера.
+\newpage
+\section{Дообучение классического Берта}
+Необходимо дообучить Берта с качеством предсказания именованных сущностей не ниже 0.9 по метрике F1.
+\subsection{Токенизация}
+Для начала необходимо настроить токенизацию так, чтобы выровнять токены с метками так, чтобы каждому токену соответствовала одна метка.
+С методом выравнивания можно ознакомиться по пути `scripts/tokenizer.py`.
+Приведем листинг метода:
+\begin{verbatim}
+LABEL_NAMES = ['O', 'B-PER', 'I-PER', 'B-ORG', 'I-ORG', 
+              'B-LOC', 'I-LOC', 'B-MISC', 'I-MISC']
+
+def align_labels_with_tokens(tags, tokenized_text):
+    res = []
+    
+    prev_idx = None
+
+    for idx in tokenized_text.word_ids():
+
+        if idx is None:
+            res.append(-100)
+            
+        elif idx != prev_idx:
+            res.append(tags[idx])
+            
+        else:
+            tag = LABEL_NAMES[tags[idx]]
+            cur_tag_idx = tags[idx] + 1 if tag.startswith('B-') else 0
+            res.append(cur_tag_idx)
+        
+        prev_idx = idx
+    
+    return res
+\end{verbatim}
+Далее токенизируем весь датасет и перейдем к обучению модели.
+
+\subsection{Дообучение Берта}
+Размер базовой модели $107\_726\_601 \approx 108$М параметров. \\
+Приведем основные параметры обучения:
+
+\begin{verbatim}
+TrainingArguments(
+    learning_rate=1e-5,
+    warmup_steps=1000,
+    per_device_train_batch_size=16,
+    per_device_eval_batch_size=16,
+    max_grad_norm=1.0,
+    num_train_epochs=5,    
+)
+\end{verbatim}
+То есть учить будем не самым большим батчем (16), с клиппингом градиентов и вармапом в 1000 шагов, 5 эпох (4390 шагов с заданным значением батча) и небольшим шагом обучения ($10^{-5}$).\\
+Зафиксируем указанные параметры, произведем fit/predict, метрики залогируем в TensorBoard, валидационные метрики будем снимать раз в 500 шагов: \\
+\begin{figure}[!htb]
+    \centering
+    \includegraphics[width=0.95\linewidth]{pics/train_loss_ft.png}
+    \caption{Трейн лосс ft-Берта}
+    \label{pic 1}
+\end{figure}
+\begin{figure}[!htb]
+    \centering
+    \includegraphics[width=0.9\linewidth]{pics/val_loss_ft.png}
+    \caption{Валидационный лосс ft-Берта}
+    \label{pic 2}
+\end{figure} \\  \\ \\ 
+Лосс на обучении и на валидации стабильно падает. Рассмотрим как отработал warmup\_steps: \\
+\begin{figure}[!htb]
+    \centering
+    \includegraphics[width=0.9\linewidth]{pics/lr_ft.png}
+    \caption{Шаг обучения ft-Берта}
+    \label{pic 3}
+\end{figure} \\
+До 1000 шага lr растет, после падает -- с warmup\_steps все в порядке. Рассмотрим теперь целевую метрику на валидационном датасете: \\
+\begin{figure}[!htb]
+    \centering
+    \includegraphics[width=0.9\linewidth]{pics/eval_f1_ft.png}
+    \caption{Валидационная f1-мера ft-Берта}
+    \label{pic 4}
+\end{figure} \\ 
+Начиная с $\approx 1800$ шага значение f1-меры превысило 0.91, данное значение ставится как минимальное, которое необходимо преодолеть. По итогу обученная модель выходит на качество $0.93$.
+
+\section{Факторизация матрицы эмбеддингов}
+В данной части задания предлагается разложить матрицу эмбеддингов Берта на произведение двух матриц с меньшим числом параметров. Реализацию данного метода можно найти в `scipts/embed\_factorization.py`. \\
+За начальное приближение матриц факторизации возьмем составляющие truncated-SVD разложения:
+\begin{verbatim}
+    svd = TruncatedSVD(n_components=self.hidden_embed_dim)
+    US = svd.fit_transform(embedding_matrix)
+    V = svd.components_
+    
+    self.A.weight.data.copy_(torch.from_numpy(US))
+    self.B.weight.data.copy_(torch.from_numpy(V.T))
+\end{verbatim}
+Тогда итоговое преобразование эмбеддингов будет иметь вид:
+\begin{verbatim}
+    embeds = self.B(self.A(input_ids))
+\end{verbatim}\\
+, где матрицы A и B будут обучаемыми параметрами модели.\\
+\\
+Зафиксировав "скрытую размерность" матриц A и B равной 64, рассмотрим как изменится количество обучаемых параметров:
+\begin{itemize}
+    \item Новое число параметров: 87\_362\_569
+    \item Было: 107\_726\_601
+    \item Отличие: 18.9\%
+\end{itemize} \\
+Тем самым удалось срезать 20М параметров. \\
+\\
+Рассмотрим результаты обучения в двух возможных сетапах -- с начального Берта (без дообучения) и с дообученного Берта. Параметры обучения остаются фиксированными с прошлого запуска:
+\begin{figure}[!htb]
+    \centering
+    \includegraphics[width=1\linewidth]{pics/factorization_f1.png}
+    \caption{Валидационная f1-мера Берта с факторизованной матрицей эмбеддингов, розовая кривая -- обучение с дообученного Берта, голубая -- с не дообученного}
+    \label{pic 5}
+\end{figure} \\
+Видно, что к концу обучения обе модели достигают поставленного порога качества в $0.87$ по f1-мере. При этом модель, стартовавшая с дообученный Берт, быстрее достигает высоких значений метрики, и на конечном шаге валидации превосходит модель, стартовавшую с недообученного Берта, -- $0.904$ против $0.886$.
+
+\section{Дистилляция знаний}
+В данной части задания предлагается обучить дистилляцию в соответствии со следующей схемой:
+\begin{figure}[!htb]
+    \centering
+    \includegraphics[width=1\linewidth]{pics/distillation_schema.png}
+    \caption{Схема дистилляция}
+    \label{pic 6}
+\end{figure} \\
+Реализацию данного метода можно найти в `scipts/distill\_bert.py`. \\
+Самой главной частью этого метода является функция ошибки, поэтому приведем краткий листинг ее подсчета:
+\begin{verbatim}
+    student_log_proba = F.log_softmax(student_logits / self.tau, dim=-1)
+    teacher_log_proba = F.log_softmax(teacher_logits / self.tau, dim=-1)
+    
+    kl_loss= self.kl_loss(student_log_proba[valid_mask], teacher_log_proba[valid_mask])
+    
+    kl_loss = kl_loss * (self.tau ** 2)
+    
+    ce_loss = self.ce_loss(student_logits[valid_mask], labels[valid_mask])
+    
+    total_loss = self.alpha * kl_loss + (1 - self.alpha) * ce_loss
+\end{verbatim}\\
+, где $\tau, \alpha$ -- числовые коэффициенты, $valid\_mask$ -- маска для отбрасывания паддинг-токенов.\\ \\
+В роли учителя зафиксируем дообученный Берт. В роли ученика сконфигурируем маленького Берта с параметрами: 
+\begin{verbatim}
+BertConfig.from_pretrained(
+    'bert-base-cased',
+    hidden_size=512,
+    num_hidden_layers=4,
+    num_attention_heads=4,
+    intermediate_size=512
+)
+\end{verbatim}\\
+, что даст в точности $21\_426\_697$ обучаемых параметров.
+\newpage Установим параметры $\tau=3.0, \alpha=0.5$, остальные параметры обучения остаются неизменными с предыдущих запусков. 
+\begin{figure}[!htb]
+    \centering
+    \includegraphics[width=1\linewidth]{pics/distill_smal_lr_f1.png}
+    \caption{Валидационная f1-мера Берта ученика}
+    \label{pic 7}
+\end{figure} \\
+Качество полученной модели не дотягивает до заданного порога $0.283 \le 0.7$. Кажется, что модель немного недоучилась, попробуем увеличить  learning rate  с $10^{-5}$ до $2*10^{-4}$, остальные параметры не меняем. Результат:\\
+\begin{figure}[!htb]
+    \centering
+    \includegraphics[width=1\linewidth]{pics/distill_increased_lr_f1.png}
+    \caption{Валидационная f1-мера Берта ученика с увеличеным learning rate}
+    \label{pic 8}
+\end{figure} \\
+По итогу удалось преодолеть заданный с помощью увеличения темпа обучения, значение метрики составило $0.7698$.
+
+\section{Итоги}
+В результате работы были выполнены все поставленные задачи:
+\begin{itemize}
+\item Успешно дообучен классический \texttt{bert-base-cased} на задачу NER. Модель достигла качества $0.93$ по метрике F1, что превышает требуемый порог в $0.9$.
+\item Применен метод факторизации матрицы эмбеддингов, позволивший сократить количество параметров модели на $18.9\%$ (с $107.7$M до $87.4$M). Факторизованная модель показала итоговое качество $0.904$, незначительно уступив оригинальной модели.
+\item Реализована дистилляция знаний с дообученного Берта (учитель) на малую модель-ученика с $21.4$M параметров. Ученик смог достичь качества $0.77$ по F1-мере, преодолев установленный порог в $0.7$.
+\end{itemize}
+
+\end{document}
